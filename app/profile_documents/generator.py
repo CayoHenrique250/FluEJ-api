@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import logging
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unicodedata
 from datetime import date, datetime
 from pathlib import Path
@@ -16,6 +18,8 @@ from fastapi import HTTPException
 PACKAGE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
 APP_TIMEZONE = ZoneInfo("America/Maceio")
+logger = logging.getLogger(__name__)
+CONVERSION_TIMEOUT_SECONDS = 180
 
 
 def _today() -> date:
@@ -115,7 +119,6 @@ def _volunteer_qualification(member: dict, private: dict) -> str:
         "nome": "nome completo",
         "nacionalidade": "nacionalidade",
         "estado_civil": "estado civil",
-        "profissao": "profissão",
         "cpf": "CPF",
         "rg": "RG",
         "endereco": "endereço completo",
@@ -132,7 +135,7 @@ def _volunteer_qualification(member: dict, private: dict) -> str:
         )
     return (
         f"{data['nome']}, {data['nacionalidade']}, {data['estado_civil']}, "
-        f"profissão {data['profissao']}, CPF n.º {data['cpf']}, RG n.º {data['rg']}, "
+        f"CPF n.º {data['cpf']}, RG n.º {data['rg']}, "
         f"residente e domiciliado(a) em {data['endereco']}, "
         f"e-mail institucional {data['email']}"
     )
@@ -145,29 +148,87 @@ def _slug(value: str) -> str:
 
 
 def _convert_to_pdf(docx_path: Path, output_dir: Path) -> Path:
+    """Converte DOCX em PDF com perfil isolado e limite ampliado para Render."""
     executable = shutil.which("libreoffice") or shutil.which("soffice")
     if not executable:
-        raise HTTPException(503, "LibreOffice não está instalado no servidor para converter DOCX em PDF.")
+        logger.error("LibreOffice não encontrado no PATH do container.")
+        raise HTTPException(
+            503,
+            "LibreOffice não está instalado no servidor para converter DOCX em PDF.",
+        )
 
+    # Cada conversão recebe um perfil próprio para evitar disputa pelo perfil
+    # padrão quando duas requisições chegam próximas uma da outra.
     profile_dir = output_dir / "lo-profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
     command = [
         executable,
         f"-env:UserInstallation={profile_dir.as_uri()}",
         "--headless",
-        "--convert-to", "pdf",
-        "--outdir", str(output_dir),
+        "--nologo",
+        "--nodefault",
+        "--norestore",
+        "--nolockcheck",
+        "--convert-to",
+        "pdf:writer_pdf_Export",
+        "--outdir",
+        str(output_dir),
         str(docx_path),
     ]
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
-    except subprocess.TimeoutExpired as exc:
-        raise HTTPException(504, "A conversão do documento para PDF excedeu o tempo limite.") from exc
 
+    started = time.monotonic()
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=CONVERSION_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = round(time.monotonic() - started, 2)
+        logger.exception(
+            "LibreOffice excedeu %ss ao converter %s (%.2fs).",
+            CONVERSION_TIMEOUT_SECONDS,
+            docx_path.name,
+            elapsed,
+        )
+        raise HTTPException(
+            504,
+            "A conversão do documento para PDF excedeu 180 segundos. "
+            "Verifique os recursos do serviço Render e o tamanho do modelo DOCX.",
+        ) from exc
+    except OSError as exc:
+        logger.exception("Não foi possível iniciar o LibreOffice.")
+        raise HTTPException(
+            503,
+            "Não foi possível iniciar o LibreOffice no servidor.",
+        ) from exc
+
+    elapsed = round(time.monotonic() - started, 2)
     pdf_path = output_dir / f"{docx_path.stem}.pdf"
+
     if result.returncode != 0 or not pdf_path.exists():
-        # Registra a causa no log do Render sem expor caminhos internos ao aplicativo.
-        details = (result.stderr or result.stdout or "sem detalhes")[-1200:]
-        raise HTTPException(500, f"Não foi possível converter o DOCX em PDF. Detalhe: {details}")
+        details = (result.stderr or result.stdout or "sem detalhes")[-2000:]
+        logger.error(
+            "Falha LibreOffice rc=%s tempo=%.2fs stdout=%s stderr=%s",
+            result.returncode,
+            elapsed,
+            (result.stdout or "")[-1000:],
+            (result.stderr or "")[-1000:],
+        )
+        raise HTTPException(
+            500,
+            f"Não foi possível converter o DOCX em PDF. Detalhe: {details}",
+        )
+
+    logger.info(
+        "DOCX convertido em PDF: arquivo=%s tempo=%.2fs tamanho=%s bytes",
+        docx_path.name,
+        elapsed,
+        pdf_path.stat().st_size,
+    )
     return pdf_path
 
 
