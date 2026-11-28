@@ -115,6 +115,7 @@ def _volunteer_qualification(member: dict, private: dict) -> str:
         "nome": "nome completo",
         "nacionalidade": "nacionalidade",
         "estado_civil": "estado civil",
+        "profissao": "profissão",
         "cpf": "CPF",
         "rg": "RG",
         "endereco": "endereço completo",
@@ -131,7 +132,7 @@ def _volunteer_qualification(member: dict, private: dict) -> str:
         )
     return (
         f"{data['nome']}, {data['nacionalidade']}, {data['estado_civil']}, "
-        f"CPF n.º {data['cpf']}, RG n.º {data['rg']}, "
+        f"profissão {data['profissao']}, CPF n.º {data['cpf']}, RG n.º {data['rg']}, "
         f"residente e domiciliado(a) em {data['endereco']}, "
         f"e-mail institucional {data['email']}"
     )
