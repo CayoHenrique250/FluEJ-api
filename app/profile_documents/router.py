@@ -36,7 +36,7 @@ def _get_member(admin: SupabaseAdmin, member_id: str, user: Usuario | None = Non
     # no Supabase. Eles servem como fallback quando member_private_data ainda
     # não possui uma linha completa para o integrante.
     rows = admin.select("members", {
-        "select": "id,nome,cargo,setor,ativo,cpf,data_nascimento,email",
+        "select": "id,nome,cargo,setor,ativo,cpf,data_nascimento,email,telefone",
         "id": f"eq.{member_id}",
         "limit": "1",
     })
@@ -71,7 +71,7 @@ def _get_private(
     # A tabela members já contém nome, CPF, data de nascimento e e-mail.
     # Usa esses campos quando ainda não estiverem preenchidos na tabela privada.
     if member:
-        for field in ("nome", "cpf", "data_nascimento", "email"):
+        for field in ("nome", "cpf", "data_nascimento", "email", "telefone"):
             if not private.get(field) and member.get(field) is not None:
                 private[field] = member[field]
 
