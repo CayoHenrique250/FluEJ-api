@@ -27,10 +27,13 @@ class SupabaseAdmin:
         self.key = settings.supabase_service_key
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        headers = {
-            "apikey": self.key,
-            "Authorization": f"Bearer {self.key}",
-        }
+        # As chaves novas sb_secret_ não são JWTs: devem ser enviadas no
+        # cabeçalho apikey, e não como Bearer. Para manter compatibilidade com
+        # a antiga service_role (JWT, normalmente iniciada por eyJ), enviamos
+        # Authorization somente nesse formato legado.
+        headers = {"apikey": self.key}
+        if self.key.startswith("eyJ"):
+            headers["Authorization"] = f"Bearer {self.key}"
         if extra:
             headers.update(extra)
         return headers

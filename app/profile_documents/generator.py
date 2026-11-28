@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
 import tempfile
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from docx import Document
 from fastapi import HTTPException
@@ -15,46 +15,32 @@ from fastapi import HTTPException
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
+APP_TIMEZONE = ZoneInfo("America/Maceio")
 
 
-def _format_date(value: date | str | None) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        value = date.fromisoformat(value[:10])
-    return value.strftime("%d/%m/%Y")
+def _today() -> date:
+    return datetime.now(APP_TIMEZONE).date()
 
 
-def _replace_once_in_paragraph(paragraph, marker: str, replacement: str) -> bool:
-    """Substitui marcador mesmo quando o Word o dividiu em vários runs."""
-    runs = paragraph.runs
-    full_text = "".join(run.text for run in runs)
-    start = full_text.find(marker)
-    if start < 0:
-        return False
-    end = start + len(marker)
-    positions = []
-    cursor = 0
-    for index, run in enumerate(runs):
-        run_start = cursor
-        run_end = cursor + len(run.text)
-        positions.append((index, run_start, run_end))
-        cursor = run_end
-    start_run = next(i for i, a, b in positions if a <= start < b or (a == b == start))
-    end_run = next(i for i, a, b in positions if a < end <= b or (a == b == end))
-    start_offset = start - positions[start_run][1]
-    end_offset = end - positions[end_run][1]
-    if start_run == end_run:
-        original = runs[start_run].text
-        runs[start_run].text = original[:start_offset] + replacement + original[end_offset:]
-    else:
-        first_text = runs[start_run].text
-        last_text = runs[end_run].text
-        runs[start_run].text = first_text[:start_offset] + replacement
-        for index in range(start_run + 1, end_run):
-            runs[index].text = ""
-        runs[end_run].text = last_text[end_offset:]
-    return True
+def _as_date(value: date | str | None, field_name: str) -> date | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
+    try:
+        if re.fullmatch(r"\d{2}/\d{2}/\d{4}", raw):
+            return datetime.strptime(raw, "%d/%m/%Y").date()
+        return date.fromisoformat(raw[:10])
+    except ValueError as exc:
+        raise HTTPException(422, f"A data '{field_name}' está inválida. Use AAAA-MM-DD ou DD/MM/AAAA.") from exc
+
+
+def _format_date(value: date | str | None, field_name: str = "data") -> str:
+    parsed = _as_date(value, field_name)
+    return parsed.strftime("%d/%m/%Y") if parsed else ""
 
 
 def _all_paragraphs(document):
@@ -72,46 +58,83 @@ def _all_paragraphs(document):
             yield paragraph
 
 
-def _replace_document_markers(document, replacements: dict[str, str], repeated: dict[str, list[str]] | None = None):
+def _replace_once_in_paragraph(paragraph, marker: str, replacement: str) -> bool:
+    """Substitui marcadores mesmo quando o Word divide o texto em vários runs."""
+    runs = paragraph.runs
+    full_text = "".join(run.text for run in runs)
+    start = full_text.find(marker)
+    if start < 0:
+        return False
+
+    end = start + len(marker)
+    spans: list[tuple[int, int, int]] = []
+    cursor = 0
+    for index, run in enumerate(runs):
+        run_start = cursor
+        run_end = cursor + len(run.text)
+        spans.append((index, run_start, run_end))
+        cursor = run_end
+
+    start_run = next((i for i, a, b in spans if a <= start < b), None)
+    end_run = next((i for i, a, b in spans if a < end <= b), None)
+    if start_run is None or end_run is None:
+        raise ValueError(f"Não foi possível localizar o marcador {marker!r} no parágrafo.")
+
+    start_offset = start - spans[start_run][1]
+    end_offset = end - spans[end_run][1]
+
+    if start_run == end_run:
+        run = runs[start_run]
+        run.text = run.text[:start_offset] + replacement + run.text[end_offset:]
+    else:
+        first = runs[start_run]
+        last = runs[end_run]
+        first.text = first.text[:start_offset] + replacement
+        for index in range(start_run + 1, end_run):
+            runs[index].text = ""
+        last.text = last.text[end_offset:]
+    return True
+
+
+def _replace_markers(document, replacements: dict[str, str]) -> None:
     for paragraph in _all_paragraphs(document):
         for marker, value in replacements.items():
             while _replace_once_in_paragraph(paragraph, marker, value):
                 pass
-        if repeated:
-            for marker, values in repeated.items():
-                for value in values:
-                    _replace_once_in_paragraph(paragraph, marker, value)
 
 
-def _volunteer_qualification(private: dict) -> str:
-    required = ["nome", "nacionalidade", "estado_civil", "profissao", "cpf", "rg", "endereco", "email"]
-    missing = [field for field in required if not private.get(field)]
-    if missing:
-        raise HTTPException(422, "Complete os dados pessoais do membro antes de gerar o termo.")
-    return (
-        f"{private['nome']}, {private['nacionalidade']}, {private['estado_civil']}, "
-        f"{private['profissao']}, inscrito(a) no CPF sob o n.º {private['cpf']}, "
-        f"RG n.º {private['rg']}, residente e domiciliado(a) em {private['endereco']}, "
-        f"e-mail {private['email']}"
-    )
+def _value(private: dict, member: dict, key: str) -> str:
+    value = private.get(key)
+    if value in (None, ""):
+        value = member.get(key)
+    return str(value).strip() if value not in (None, "") else ""
 
 
-def _company_from_env() -> dict[str, str]:
-    keys = {
-        "razao_social": "EMPRESA_RAZAO_SOCIAL",
-        "nome_fantasia": "EMPRESA_NOME_FANTASIA",
-        "cnpj": "EMPRESA_CNPJ",
-        "endereco": "EMPRESA_ENDERECO",
-        "email": "EMPRESA_EMAIL",
-        "representante_nome": "EMPRESA_REPRESENTANTE_NOME",
-        "representante_cpf": "EMPRESA_REPRESENTANTE_CPF",
-        "cidade_uf": "EMPRESA_CIDADE_UF",
+def _volunteer_qualification(member: dict, private: dict) -> str:
+    fields = {
+        "nome": "nome completo",
+        "nacionalidade": "nacionalidade",
+        "estado_civil": "estado civil",
+        "cpf": "CPF",
+        "rg": "RG",
+        "endereco": "endereço completo",
+        "email": "e-mail institucional",
     }
-    data = {field: os.getenv(env, "").strip() for field, env in keys.items()}
-    missing = [env for field, env in keys.items() if not data[field]]
+    data = {key: _value(private, member, key) for key in fields}
+    missing = [label for key, label in fields.items() if not data[key]]
     if missing:
-        raise HTTPException(503, "Configure os dados institucionais no ambiente do backend: " + ", ".join(missing))
-    return data
+        raise HTTPException(
+            422,
+            "Complete os dados pessoais do membro antes de gerar o termo. Campos ausentes: "
+            + ", ".join(missing)
+            + ".",
+        )
+    return (
+        f"{data['nome']}, {data['nacionalidade']}, {data['estado_civil']}, "
+        f"CPF n.º {data['cpf']}, RG n.º {data['rg']}, "
+        f"residente e domiciliado(a) em {data['endereco']}, "
+        f"e-mail institucional {data['email']}"
+    )
 
 
 def _slug(value: str) -> str:
@@ -124,6 +147,7 @@ def _convert_to_pdf(docx_path: Path, output_dir: Path) -> Path:
     executable = shutil.which("libreoffice") or shutil.which("soffice")
     if not executable:
         raise HTTPException(503, "LibreOffice não está instalado no servidor para converter DOCX em PDF.")
+
     profile_dir = output_dir / "lo-profile"
     command = [
         executable,
@@ -137,83 +161,91 @@ def _convert_to_pdf(docx_path: Path, output_dir: Path) -> Path:
         result = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "A conversão do documento para PDF excedeu o tempo limite.") from exc
+
     pdf_path = output_dir / f"{docx_path.stem}.pdf"
     if result.returncode != 0 or not pdf_path.exists():
-        raise HTTPException(500, "Não foi possível converter o modelo DOCX em PDF.")
+        # Registra a causa no log do Render sem expor caminhos internos ao aplicativo.
+        details = (result.stderr or result.stdout or "sem detalhes")[-1200:]
+        raise HTTPException(500, f"Não foi possível converter o DOCX em PDF. Detalhe: {details}")
     return pdf_path
 
 
-def generate_pdf(
-    tipo: str,
-    member: dict,
-    private: dict,
-    request_data,
-) -> tuple[bytes, str]:
-    company = _company_from_env()
-    today = request_data.data_assinatura or date.today()
-    member_name = private.get("nome") or member.get("nome") or "membro"
+def generate_pdf(tipo: str, member: dict, private: dict, request_data) -> tuple[bytes, str]:
+    """Gera PDF usando os modelos oficiais com os dados institucionais já fixos nos DOCX.
+
+    Os dados fixos da Starti, do representante e das testemunhas ficam nos modelos.
+    O backend só preenche os dados do membro e as datas de cada documento.
+    """
+    today = _today()
+    signature_date = _as_date(getattr(request_data, "data_assinatura", None), "data_assinatura") or today
+    member_name = _value(private, member, "nome") or "membro"
     safe_name = _slug(member_name)
+    qualification = _volunteer_qualification(member, private)
+
+    if tipo == "voluntariado":
+        # O modelo fornecido já fixa o Processo Seletivo 2026 e o encerramento em 31/12/2026.
+        source = TEMPLATES_DIR / "termo_voluntariado.docx"
+        replacements = {
+            "{{QUALIFICACAO_VOLUNTARIO}}": qualification,
+            "{{DATA_ASSINATURA}}": _format_date(signature_date, "data_assinatura"),
+        }
+        output_name = f"termo_voluntariado_{safe_name}_{signature_date.isoformat()}"
+
+    elif tipo == "encerramento":
+        start_date = (
+            _as_date(getattr(request_data, "data_inicio_voluntariado", None), "data_inicio_voluntariado")
+            or _as_date(private.get("data_inicio_voluntariado"), "data_inicio_voluntariado")
+        )
+        if not start_date:
+            raise HTTPException(
+                422,
+                "Cadastre a data_inicio_voluntariado do membro ou informe essa data ao gerar o termo.",
+            )
+
+        termination_date = _as_date(
+            getattr(request_data, "data_encerramento", None), "data_encerramento"
+        )
+        if not termination_date:
+            raise HTTPException(422, "Informe data_encerramento para gerar o termo de encerramento.")
+
+        # O modelo possui uma data final do período de atividades e outra de encerramento do termo.
+        # Se a data final das atividades não for enviada separadamente, usamos a data de encerramento.
+        activity_end_date = (
+            _as_date(getattr(request_data, "data_fim_atividades", None), "data_fim_atividades")
+            or termination_date
+        )
+        source = TEMPLATES_DIR / "termo_encerramento.docx"
+        replacements = {
+            "{{QUALIFICACAO_VOLUNTARIO}}": qualification,
+            "{{NOME_VOLUNTARIO}}": member_name,
+            "{{DATA_ADESAO}}": _format_date(start_date, "data_inicio_voluntariado"),
+            "{{DATA_FIM_ATIVIDADES}}": _format_date(activity_end_date, "data_fim_atividades"),
+            "{{DATA_ENCERRAMENTO}}": _format_date(termination_date, "data_encerramento"),
+            "{{CIDADE_UF}}": "Arapiraca-AL",
+            "{{DATA_ASSINATURA}}": _format_date(signature_date, "data_assinatura"),
+        }
+        output_name = f"termo_encerramento_{safe_name}_{signature_date.isoformat()}"
+
+    else:
+        raise HTTPException(400, "Tipo de documento inválido.")
+
+    if not source.exists():
+        raise HTTPException(500, f"Modelo do documento não encontrado: {source.name}.")
 
     with tempfile.TemporaryDirectory(prefix="fluej-doc-") as temp:
         temp_dir = Path(temp)
-        if tipo == "voluntariado":
-            if not request_data.data_termino_prevista:
-                raise HTTPException(422, "Informe data_termino_prevista: o modelo anexado possui essa data na cláusula 5ª.")
-            source = TEMPLATES_DIR / "termo_voluntariado.docx"
-            doc = Document(source)
-            replacements = {
-                "[Razão social da Empresa júnior]": company["razao_social"],
-                "[XXX]": company["nome_fantasia"],
-                "[nº do CNPJ]": company["cnpj"],
-                "[endereço completo da Empresa Júnior]": company["endereco"],
-                "<XXX>": company["email"],
-                "[nome da Empresa Júnior]": company["nome_fantasia"],
-                "[qualificação completa do voluntário, contendo nome completo, nacionalidade, estado civil, profissão, CPF, RG, endereço completo e e-mail]": _volunteer_qualification(private),
-                "202X": os.getenv("PROCESSO_SELETIVO_ANO", str(today.year)),
-                "[data de encerramento]": _format_date(request_data.data_termino_prevista),
-                "[cidade e estado]": company["cidade_uf"],
-                "[data de assinatura]": _format_date(today),
-                "[Empresa Junior]": company["nome_fantasia"],
-                "[representante legal]": company["representante_nome"],
-            }
-            _replace_document_markers(doc, replacements)
-            repeated = {"XXX": [company["representante_nome"], company["representante_cpf"]]}
-            _replace_document_markers(doc, {}, repeated)
-            output_name = f"termo_voluntariado_{safe_name}_{today.isoformat()}"
-        elif tipo == "encerramento":
-            data_inicio = request_data.data_inicio_voluntariado or private.get("data_inicio_voluntariado")
-            if not data_inicio:
-                raise HTTPException(422, "Informe ou cadastre data_inicio_voluntariado antes de gerar o encerramento.")
-            data_encerramento = request_data.data_encerramento or today
-            source = TEMPLATES_DIR / "termo_encerramento.docx"
-            doc = Document(source)
-            replacements = {
-                "[[RAZAO_SOCIAL]]": company["razao_social"],
-                "[[NOME_FANTASIA]]": company["nome_fantasia"],
-                "[[CNPJ]]": company["cnpj"],
-                "[[ENDERECO_EMPRESA]]": company["endereco"],
-                "[[EMAIL_EMPRESA]]": company["email"],
-                "[[REPRESENTANTE_NOME]]": company["representante_nome"],
-                "[[REPRESENTANTE_CPF]]": company["representante_cpf"],
-                "[[QUALIFICACAO_VOLUNTARIO]]": _volunteer_qualification(private),
-                "[[DATA_ADESAO]]": _format_date(data_inicio),
-                "[[NOME_VOLUNTARIO]]": member_name,
-                "[[DATA_INICIO]]": _format_date(data_inicio),
-                "[[DATA_ENCERRAMENTO]]": _format_date(data_encerramento),
-                "[[DATA_ASSINATURA]]": _format_date(today),
-                "[[CIDADE_UF]]": company["cidade_uf"],
-            }
-            _replace_document_markers(doc, replacements)
-            output_name = f"termo_encerramento_{safe_name}_{today.isoformat()}"
-        else:
-            raise HTTPException(400, "Tipo de documento inválido.")
+        doc = Document(source)
+        _replace_markers(doc, replacements)
 
         unresolved = []
         for paragraph in _all_paragraphs(doc):
-            if re.search(r"\[[^\]]+\]|\[\[[^\]]+\]\]|\bXXX\b|<XXX>", paragraph.text):
+            if re.search(r"\{\{[A-Z0-9_]+\}\}|\[[^\]]+\]|<XXX>|\bXXX\b", paragraph.text):
                 unresolved.append(paragraph.text)
         if unresolved:
-            raise HTTPException(422, "O modelo contém campos não preenchidos. Confira os dados e o mapeamento do documento.")
+            raise HTTPException(
+                422,
+                "O modelo contém campos que não foram preenchidos. Confira o cadastro do membro e os marcadores do DOCX.",
+            )
 
         docx_path = temp_dir / f"{output_name}.docx"
         doc.save(docx_path)

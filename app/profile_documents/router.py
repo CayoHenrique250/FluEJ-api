@@ -32,27 +32,50 @@ def _require_role(user: Usuario, roles: set[str]) -> None:
 
 
 def _get_member(admin: SupabaseAdmin, member_id: str, user: Usuario | None = None) -> dict:
+    # Estes campos existem na tabela members conforme a estrutura apresentada
+    # no Supabase. Eles servem como fallback quando member_private_data ainda
+    # não possui uma linha completa para o integrante.
     rows = admin.select("members", {
-        "select": "id,nome,cargo,setor,ativo",
+        "select": "id,nome,cargo,setor,ativo,cpf,data_nascimento,email",
         "id": f"eq.{member_id}",
         "limit": "1",
     })
     if not rows:
         raise HTTPException(404, "Membro não encontrado.")
     member = rows[0]
-    # Reaproveita a regra setorial já aplicada nas demais consultas da FluEJ API.
-    if user is not None and user.restrito_ao_setor and member.get("setor") != user.setor:
+    # Os três perfis autorizados a abrir o perfil individual (presidente, RH
+    # e orientador) podem consultar membros de todos os setores. A restrição
+    # setorial continua existindo nas demais rotas da API, como ranking.
+    if (
+        user is not None
+        and user.perfil not in PROFILE_ROLES
+        and user.restrito_ao_setor
+        and member.get("setor") != user.setor
+    ):
         raise HTTPException(403, "Você só pode acessar membros do seu setor.")
     return member
 
 
-def _get_private(admin: SupabaseAdmin, member_id: str) -> dict:
+def _get_private(
+    admin: SupabaseAdmin,
+    member_id: str,
+    member: dict | None = None,
+) -> dict:
     rows = admin.select("member_private_data", {
         "select": "member_id,nome,email,telefone,data_nascimento,cpf,rg,nacionalidade,estado_civil,profissao,endereco,data_inicio_voluntariado",
         "member_id": f"eq.{member_id}",
         "limit": "1",
     })
-    return rows[0] if rows else {}
+    private = dict(rows[0]) if rows else {"member_id": member_id}
+
+    # A tabela members já contém nome, CPF, data de nascimento e e-mail.
+    # Usa esses campos quando ainda não estiverem preenchidos na tabela privada.
+    if member:
+        for field in ("nome", "cpf", "data_nascimento", "email"):
+            if not private.get(field) and member.get(field) is not None:
+                private[field] = member[field]
+
+    return private
 
 
 def _get_document(admin: SupabaseAdmin, document_id: str) -> dict:
@@ -78,7 +101,7 @@ def get_member_profile(
 ):
     _require_role(user, PROFILE_ROLES)
     member = _get_member(admin, member_id, user)
-    private = _get_private(admin, member_id)
+    private = _get_private(admin, member_id, member)
     if user.perfil == "orientador":
         # O orientador visualiza o perfil, mas não recebe identificadores civis/endereço.
         private = {key: value for key, value in private.items() if key in {"member_id", "nome", "email", "telefone", "data_inicio_voluntariado"}}
@@ -88,8 +111,14 @@ def get_member_profile(
         "order": "created_at.desc",
     })
     # A API retorna somente os dados pessoais necessários à tela autorizada.
+    member_response = dict(member)
+    if user.perfil == "orientador":
+        # Não expõe CPF nem data de nascimento ao orientador.
+        member_response.pop("cpf", None)
+        member_response.pop("data_nascimento", None)
+
     return {
-        "membro": member,
+        "membro": member_response,
         "dados_pessoais": private,
         "documentos": documents,
         "permissoes": {
@@ -127,7 +156,7 @@ def generate_member_document(
     member = _get_member(admin, member_id, user)
     if member.get("ativo") is not True:
         raise HTTPException(409, "Não é possível gerar um termo novo para um membro inativo.")
-    private = _get_private(admin, member_id)
+    private = _get_private(admin, member_id, member)
     private.setdefault("nome", member.get("nome"))
     content, file_name = generate_pdf(tipo, member, private, payload)
     sha256 = hashlib.sha256(content).hexdigest()
@@ -233,7 +262,7 @@ def get_document_email_draft(
     _require_role(user, MANAGE_ROLES)
     document = _get_document(admin, document_id)
     member = _get_member(admin, document["member_id"], user)
-    private = _get_private(admin, document["member_id"])
+    private = _get_private(admin, document["member_id"], member)
     recipient = private.get("email")
     if not recipient:
         raise HTTPException(422, "O membro não possui e-mail cadastrado.")
@@ -247,7 +276,7 @@ def get_document_email_draft(
             "Encaminhamos o Termo de Adesão ao Voluntariado para conferência e assinatura. "
             "Após a assinatura, solicitamos que devolva o documento ao setor responsável.\n\n"
             f"Data de preparação da mensagem: {prepared_at}.\n\n"
-            "Atenciosamente,\nRecursos Humanos – Empresa Júnior."
+            "Atenciosamente,\nRecursos Humanos – Starti Projetos e Consultoria."
         )
     else:
         subject = f"Termo de Encerramento ao Voluntariado – {name}"
@@ -256,7 +285,7 @@ def get_document_email_draft(
             "Encaminhamos o Termo de Encerramento ao Voluntariado para sua conferência e assinatura. "
             "Guarde uma cópia do documento assinado.\n\n"
             f"Data de preparação da mensagem: {prepared_at}.\n\n"
-            "Atenciosamente,\nRecursos Humanos – Empresa Júnior."
+            "Atenciosamente,\nRecursos Humanos – Starti Projetos e Consultoria."
         )
     return {
         "to": recipient,

@@ -1,7 +1,7 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 DocumentType = Literal["voluntariado", "encerramento"]
@@ -9,11 +9,15 @@ DocumentType = Literal["voluntariado", "encerramento"]
 
 class GenerateDocumentRequest(BaseModel):
     data_assinatura: date | None = None
-    # O modelo de adesão anexado possui um campo chamado [data de encerramento].
-    # Exigimos a data para não gerar um documento com esse marcador em aberto.
+    # Mantido apenas para compatibilidade com versões antigas do app.
+    # O termo de adesão atual já fixa o encerramento em 31/12/2026 no modelo.
     data_termino_prevista: date | None = None
-    # Pode ser informada aqui quando ainda não estiver cadastrada no Supabase.
+    # Data de início registrada no cadastro do membro; opcional quando já existir no banco.
     data_inicio_voluntariado: date | None = None
+    # Data em que o membro efetivamente deixou de realizar as atividades.
+    # Quando omitida, o gerador usa data_encerramento.
+    data_fim_atividades: date | None = None
+    # Data usada na Cláusula 2ª do termo de encerramento.
     data_encerramento: date | None = None
 
 
